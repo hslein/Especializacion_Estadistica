@@ -5,6 +5,7 @@ No descarga ni entrena nada: lee las tablas que guarda el cuaderno.
 """
 from pathlib import Path
 
+import altair as alt
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -18,7 +19,8 @@ def cargar():
     cambios = pd.read_csv(CARPETA / "datos_tablero.csv", parse_dates=["fecha"])
     pronostico = pd.read_csv(CARPETA / "pronostico.csv")
     errores = pd.read_csv(CARPETA / "errores_modelos.csv")
-    return cambios, pronostico, errores
+    trm = pd.read_csv(CARPETA / "trm_congelada.csv", parse_dates=["vigenciadesde"])
+    return cambios, pronostico, errores, trm
 
 
 def numero(x, decimales=1):
@@ -31,7 +33,7 @@ def pesos(x):
     return f"${numero(x / 1e6)} M"
 
 
-cambios, pronostico, errores = cargar()
+cambios, pronostico, errores, trm = cargar()
 hoy = pronostico["tasa_hoy"].iloc[0]
 
 # ---------- Opciones de quien decide ----------
@@ -52,33 +54,41 @@ cubrir = pagar_hoy * (1 + recargo)
 interes = pagar_hoy * ((1 + caja) ** (91 / 365) - 1)      # lo que gana la plata si no se gasta hoy
 extra = pagar_hoy * (c - recargo)                         # esperar menos cubrir
 
-st.title("Factura en dólares: ¿pagar hoy, cubrir o esperar?")
+st.title("💵 Factura en dólares: ¿pagar hoy, cubrir o esperar?")
 st.caption(f"Para la gerencia financiera. TRM vigente desde el {pronostico['fecha_hoy'].iloc[0]}: ${numero(hoy, 2)}")
 
 a, b, d = st.columns(3)
-a.metric("Pagar hoy", pesos(pagar_hoy))
-b.metric("Cubrir (se paga en 91 días)", pesos(cubrir))
+a.metric("Pagar hoy", pesos(pagar_hoy), border=True)
+b.metric("Cubrir (se paga en 91 días)", pesos(cubrir), border=True)
 d.metric("Esperar: entre (9 de cada 10 casos)",
-         f"{numero(pagar_hoy * (1 + c.quantile(0.05)) / 1e6, 0)} y {numero(pagar_hoy * (1 + c.quantile(0.95)) / 1e6, 0)} M")
+         f"{numero(pagar_hoy * (1 + c.quantile(0.05)) / 1e6, 0)} y {numero(pagar_hoy * (1 + c.quantile(0.95)) / 1e6, 0)} M", border=True)
 
 if interes > cubrir - pagar_hoy:
     st.success(f"Sin riesgo cambiario, conviene **cubrir**: la caja gana {pesos(interes)} y el recargo cuesta {pesos(cubrir - pagar_hoy)}.")
 else:
     st.success(f"Sin riesgo cambiario, conviene **pagar hoy**: la caja gana {pesos(interes)} y el recargo cuesta {pesos(cubrir - pagar_hoy)}.")
 
-decision, prediccion, modelos = st.tabs(["Decisión", "Pronóstico", "Modelos"])
+decision, prediccion, modelos = st.tabs(["⚖️ Decisión", "📈 Pronóstico", "🧮 Modelos"])
 
 with decision:
     st.subheader("¿Qué habría pasado al esperar en vez de cubrir?")
     x, y, z = st.columns(3)
-    x.metric("Veces que convenía cubrir", f"{numero((extra > 0).mean() * 100, 0)} %")
-    y.metric("Caso malo (5 % peor): esperar costó más de", pesos(extra.quantile(0.95)))
-    z.metric("Caso bueno (5 % mejor): esperar ahorró más de", pesos(-extra.quantile(0.05)))
+    x.metric("Veces que convenía cubrir", f"{numero((extra > 0).mean() * 100, 0)} %", border=True)
+    y.metric("Peor 5 %: esperar costó más de", pesos(extra.quantile(0.95)), border=True)
+    z.metric("Mejor 5 %: esperar ahorró más de", pesos(-extra.quantile(0.05)), border=True)
 
-    cuentas, bordes = np.histogram(extra / 1e6, bins=30)
-    barras = pd.DataFrame({"Sobrecosto de esperar (millones)": ((bordes[:-1] + bordes[1:]) / 2).round(1),
-                           "Días": cuentas})
-    st.bar_chart(barras, x="Sobrecosto de esperar (millones)", y="Días")
+    cuentas, bordes = np.histogram(extra / 1e6, bins=40)
+    barras = pd.DataFrame({"desde": bordes[:-1], "hasta": bordes[1:], "dias": cuentas})
+    barras["resultado"] = np.where((barras["desde"] + barras["hasta"]) / 2 > 0, "Esperar salió más caro", "Esperar salió más barato")
+    grafica = alt.Chart(barras).mark_bar().encode(
+        x=alt.X("desde:Q", title="Sobrecosto de esperar (millones de pesos)"), x2="hasta:Q",
+        y=alt.Y("dias:Q", title="Días"), y2=alt.datum(0),
+        color=alt.Color("resultado:N", title=None, legend=alt.Legend(orient="top"),
+                        scale=alt.Scale(domain=["Esperar salió más barato", "Esperar salió más caro"],
+                                        range=["#2A9D8F", "#E76F51"])),
+        tooltip=[alt.Tooltip("desde:Q", title="Desde (M)"), alt.Tooltip("hasta:Q", title="Hasta (M)"),
+                 alt.Tooltip("dias:Q", title="Días")])
+    st.altair_chart(grafica, width="stretch")
     st.caption("A la derecha de cero, esperar salió más caro que cubrir. A la izquierda, más barato. Con recargo 0 se compara contra pagar hoy.")
 
     st.subheader("La decisión en tres frases")
@@ -94,6 +104,15 @@ with prediccion:
         rango = "" if pd.isna(f["bajo"]) else f" (9 de cada 10 casos: ${numero(f['bajo'], 0)} a ${numero(f['alto'], 0)})"
         st.markdown(f"- **{f['horizonte']}:** ${numero(f['pronostico'], 2)}{rango}")
     st.caption("A tres meses se usa la tasa de hoy, porque ningún modelo la superó en prueba.")
+
+    st.subheader("Cómo se ha movido el dólar")
+    anio = st.slider("Ver desde el año", 1992, 2026, 2020)
+    historia = trm[trm["vigenciadesde"].dt.year >= anio]
+    linea = alt.Chart(historia).mark_line(color="#1D4E89").encode(
+        x=alt.X("vigenciadesde:T", title=None),
+        y=alt.Y("valor:Q", title="Pesos por dólar", scale=alt.Scale(zero=False)),
+        tooltip=[alt.Tooltip("vigenciadesde:T", title="Fecha"), alt.Tooltip("valor:Q", title="TRM", format=",.2f")])
+    st.altair_chart(linea, width="stretch")
 
 with modelos:
     st.subheader("Cuánto se equivoca cada modelo")
